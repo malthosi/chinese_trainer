@@ -64,6 +64,7 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.08em;color:var(--mute
 .duegrid b{font-size:28px;font-variant-numeric:tabular-nums;line-height:1.1}
 .duegrid span{font-size:12px;color:var(--muted);letter-spacing:.02em}
 .c-new{color:var(--easy)} .c-learn{color:var(--again)} .c-rev{color:var(--good)}
+.c-g1{color:var(--again)} .c-g2{color:var(--hard)} .c-g3{color:var(--good)} .c-g4{color:var(--easy)}
 .primary{background:var(--accent);color:var(--on-accent);border:0;border-radius:12px;padding:15px 18px;font-weight:650;font-size:17px;width:100%}
 .primary:disabled{opacity:.45;cursor:default}
 .ghost{background:none;border:1px solid var(--line);border-radius:10px;padding:9px 12px;font-size:14px}
@@ -144,7 +145,7 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.08em;color:var(--mute
 .wrow .t .e{font-size:13px;color:var(--muted)}
 .dots{display:flex;gap:4px}
 .dots i{width:10px;height:10px;border-radius:50%;background:var(--new);display:block}
-.dots i.learn{background:var(--learn)} .dots i.young{background:var(--young)} .dots i.mature{background:var(--accent)} .dots i.sus{background:transparent;border:1.5px solid var(--muted)}
+.dots i.learn{background:var(--learn)} .dots i.young{background:var(--young)} .dots i.mastered{background:var(--accent)} .dots i.sus{background:transparent;border:1.5px solid var(--muted)}
 .more{text-align:center;padding:12px;color:var(--muted);font-size:14px}
 
 /* Sheet */
@@ -182,6 +183,18 @@ textarea{width:100%;min-height:90px;font:12px/1.4 ui-monospace,Menlo,monospace;b
 .note{font-size:13px;color:var(--muted);line-height:1.5}
 .note a{color:var(--accent)}
 .toast{position:fixed;left:50%;bottom:calc(80px + env(safe-area-inset-bottom,0px));transform:translateX(-50%);background:var(--ink);color:var(--paper);padding:9px 14px;border-radius:10px;font-size:14px;z-index:50;max-width:90%}
+.score{display:flex;align-items:center;justify-content:center;flex-wrap:wrap;gap:8px 10px;font-size:14px;color:var(--muted)}
+.score b{color:var(--ink);font-variant-numeric:tabular-nums;font-size:16px}
+.smeter{width:120px;height:8px;border-radius:4px;background:var(--line);overflow:hidden}
+.smeter i{display:block;height:100%;background:var(--learn);border-radius:4px}
+.smeter.full i{background:var(--accent)}
+.mchip{background:var(--accent);color:var(--on-accent);border-radius:999px;padding:2px 9px;font-size:12px;font-weight:650}
+.grades button .d{font-size:11px;font-weight:600;opacity:.95}
+.ptsgrid{display:grid;grid-template-columns:repeat(2,1fr);gap:14px 8px;padding:4px 14px 14px}
+.ptsgrid > div{display:flex;flex-direction:column;align-items:center;gap:6px;font-size:13px;font-weight:600}
+.ptsgrid .step{gap:4px} .ptsgrid .step button{width:30px;height:32px;font-size:16px}
+.ptsgrid .step output{min-width:1.8em}
+.stepstxt{width:6.5em;font:inherit;text-align:center;padding:7px 8px;border:1px solid var(--line);border-radius:10px;background:var(--paper);color:var(--ink)}
 @media (prefers-reduced-motion: reduce){*{transition:none!important}}
 </style>
 

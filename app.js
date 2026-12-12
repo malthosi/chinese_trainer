@@ -18,54 +18,94 @@ const today = () => dayOf(Date.now());
 const dayKey = d => { const t=new Date(dayStart(d)); return t.getFullYear()+'-'+String(t.getMonth()+1).padStart(2,'0')+'-'+String(t.getDate()).padStart(2,'0'); };
 
 /* ---------- state ---------- */
-const DEFAULTS = {levels:[1], dirs:'both', newPerDay:20, maxRev:200, examples:true, exPinyin:true, exFront:false, pyFront:false, tones:true, autoplay:false, order:'level', theme:'system', _t:0};
+const SC_DEFAULTS = {pts:[-2,0,1,3], thr:5, easyMaster:true, mult:2, steps:[1,10], relearn:[10], grad:1, easyIvl:4, ease:2.5, easyBonus:1.3, hardMul:1.2, lapseMul:0.2, maxIvl:3650};
+const DEFAULTS = {levels:[1], dirs:'both', newPerDay:20, maxRev:200, examples:true, exPinyin:true, exFront:false, pyFront:false, tones:true, autoplay:false, order:'level', theme:'system', sc:SC_DEFAULTS, _t:0};
 const LS_KEY = 'hsk-trainer-v1';
 let S = {cards:{}, days:{}, settings:{...DEFAULTS}};
 function lsRead(){ try{ const t=localStorage.getItem(LS_KEY); return t?JSON.parse(t):null; }catch(e){ return null; } }
 function lsWrite(){ try{ localStorage.setItem(LS_KEY, JSON.stringify(S)); }catch(e){} }
-(function load(){ const d=lsRead(); if(d&&d.cards){ S.cards=d.cards; S.days=d.days||{}; S.settings={...DEFAULTS,...(d.settings||{})}; } })();
+const num=(v,lo,hi,def)=> (typeof v==='number'&&isFinite(v)) ? Math.min(hi,Math.max(lo,v)) : def;
+function cleanSc(x){
+  x = (x&&typeof x==='object') ? x : {}; const D=SC_DEFAULTS;
+  const steps=a=>Array.isArray(a)&&a.length&&a.length<=6&&a.every(n=>typeof n==='number'&&n>0&&n<=1440)?a.slice():null;
+  const pts=Array.isArray(x.pts)&&x.pts.length===4?x.pts.map((v,i)=>Math.round(num(v,-10,10,D.pts[i]))):D.pts.slice();
+  return {pts, thr:Math.round(num(x.thr,1,50,D.thr)), easyMaster:typeof x.easyMaster==='boolean'?x.easyMaster:D.easyMaster,
+    mult:num(x.mult,1,10,D.mult), steps:steps(x.steps)||D.steps.slice(), relearn:steps(x.relearn)||D.relearn.slice(),
+    grad:Math.round(num(x.grad,1,60,D.grad)), easyIvl:Math.round(num(x.easyIvl,1,365,D.easyIvl)), ease:num(x.ease,1.3,5,D.ease),
+    easyBonus:num(x.easyBonus,1,3,D.easyBonus), hardMul:num(x.hardMul,1,2,D.hardMul), lapseMul:num(x.lapseMul,0,1,D.lapseMul), maxIvl:Math.round(num(x.maxIvl,30,36500,D.maxIvl))};
+}
+function cleanSettings(x){ const o={...DEFAULTS,...(x&&typeof x==='object'?x:{})}; o.sc=cleanSc(o.sc); return o; }
+// Cards saved before scores existed get a starting score estimated from their interval.
+function normCard(v){
+  if(!Array.isArray(v)||v.length<9||v.length>10||!v.every(n=>typeof n==='number'&&isFinite(n))) return null;
+  if(v.length===9){ v=v.concat([v[0]===2 ? Math.min(cleanSc(S.settings.sc).thr-1, Math.round(Math.log2(v[3]+1))) : 0]); }
+  return v;
+}
+function normCards(obj){ const out={}; for(const [k,v] of Object.entries(obj||{})){ if(typeof k!=='string'||k.length>=40) continue; const c=normCard(v); if(c) out[k]=c; } return out; }
+(function load(){ const d=lsRead(); if(d&&d.cards){ S.settings=cleanSettings(d.settings); S.cards=normCards(d.cards); S.days=d.days||{}; } })();
 const st = () => S.settings;
+const SC = () => st().sc;
 
-// card array: [state, step, dueMin, ivlDays, ease, reps, lapses, lastMin, suspended]
+// card array: [state, step, dueMin, ivlDays, ease, reps, lapses, lastMin, suspended, score]
 // state: 0 new, 1 learning, 2 review, 3 relearning
 const C = k => S.cards[k];
+const blankCard = () => [0,0,0,0,SC().ease,0,0,0,0,0];
+const scoreOf = c => c ? (c[9]||0) : 0;
+const isMastered = c => !!c && c[0]!==0 && scoreOf(c) >= SC().thr;
 function dayStat(d){ const k=dayKey(d); return S.days[k] || (S.days[k]={r:0,ok:0,n:0,rv:0,x:0}); }
 
-/* ---------- scheduler (SM-2 with Anki-style learning steps) ---------- */
-const LEARN=[1,10], RELEARN=[10], GRAD=1, EASY_GRAD=4, EASY_BONUS=1.3, HARD_MUL=1.2, MAX_IVL=3650;
+/* ---------- scheduler: SM-2 with learning steps, plus a card score ----------
+   Every answer adds points to the card's score (Again/Hard/Good/Easy, adjustable).
+   Once the score reaches the mastery level, every interval is multiplied by the
+   mastery multiplier, so mastered cards come back rarely. Easy can jump a card
+   straight to mastered. */
+function newScore(prev, g){
+  const sc=SC(); let v=Math.max(0, scoreOf(prev) + sc.pts[g-1]);
+  if(g===1) v=Math.min(v, Math.floor(sc.thr/2));  // forgetting drops the card to at most half the mastery level
+  if(g===4 && sc.easyMaster) v=Math.max(v, sc.thr);
+  return Math.min(99, v);
+}
 function fuzz(ivl){ if(ivl<3) return Math.round(ivl); const f=Math.max(1,Math.round(ivl*0.05)); return Math.round(ivl - f + Math.random()*(2*f+1)); }
 function schedule(prev, g, now, preview){
-  const c = prev ? prev.slice() : [0,0,0,0,2.5,0,0,0,0];
+  const sc=SC();
+  const c = prev ? prev.slice() : blankCard();
+  if(c.length<10) c[9]=0;
   const nowMin = Math.floor(now/MIN), td = dayOf(now);
   let s=c[0], step=c[1], ivl=c[3], ease=c[4];
+  const score = newScore(prev, g); c[9]=score;
+  const mastered = score >= sc.thr;
   const fz = x => preview ? Math.round(x) : fuzz(x);
-  const toReview = days => { days=Math.min(MAX_IVL, Math.max(1, days)); c[0]=2; c[1]=0; c[3]=days; c[2]=Math.floor(dayStart(td+days)/MIN); return {days}; };
+  const toReview = days => { if(mastered) days*=sc.mult; days=Math.min(sc.maxIvl, Math.max(1, Math.round(preview?days:fuzz(days)))); c[0]=2; c[1]=0; c[3]=days; c[2]=Math.floor(dayStart(td+days)/MIN); return {days}; };
   const toLearn = (st_, mins) => { c[1]=st_; c[2]=nowMin+Math.round(mins); return {mins}; };
+  const L=sc.steps, R=sc.relearn;
   let out;
   if(s===0||s===1){
-    c[0]=1; if(s===0) step=0;
-    if(g===1) out=toLearn(0, LEARN[0]);
-    else if(g===2) out=toLearn(step, step===0&&LEARN.length>1 ? (LEARN[0]+LEARN[1])/2 : LEARN[step]);
-    else if(g===3){ if(step+1>=LEARN.length) out=toReview(GRAD); else out=toLearn(step+1, LEARN[step+1]); }
-    else out=toReview(EASY_GRAD);
+    c[0]=1; if(s===0){ step=0; c[4]=sc.ease; }
+    step=Math.min(step, L.length-1);
+    if(g===1) out=toLearn(0, L[0]);
+    else if(g===2) out=toLearn(step, step===0&&L.length>1 ? (L[0]+L[1])/2 : L[step]*1.5);
+    else if(g===3){ if(step+1>=L.length) out=toReview(sc.grad); else out=toLearn(step+1, L[step+1]); }
+    else out=toReview(sc.easyIvl);
   } else if(s===2){
     const overdue = Math.max(0, td - dayOf(c[2]*MIN));
-    const hard = Math.max(ivl+1, ivl*HARD_MUL);
-    const good = Math.max(hard+1, (ivl+overdue/2)*ease);
-    const easy = Math.max(good+1, (ivl+overdue)*ease*EASY_BONUS);
-    if(g===1){ c[6]++; c[4]=Math.max(1.3, ease-0.2); c[3]=Math.max(1, Math.round(ivl*0.2)); c[0]=3; out=toLearn(0, RELEARN[0]); }
-    else if(g===2){ c[4]=Math.max(1.3, ease-0.15); out=toReview(fz(hard)); }
-    else if(g===3){ out=toReview(fz(good)); }
-    else { c[4]=ease+0.15; out=toReview(fz(easy)); }
+    const base = mastered && isMastered(prev) ? ivl/sc.mult : ivl; // multiplier is applied once, not compounded
+    const hard = Math.max(base+1, base*sc.hardMul);
+    const good = Math.max(hard+1, (base+overdue/2)*ease);
+    const easy = Math.max(good+1, (base+overdue)*ease*sc.easyBonus);
+    if(g===1){ c[6]++; c[4]=Math.max(1.3, ease-0.2); c[3]=Math.max(1, Math.round(ivl*sc.lapseMul)); c[0]=3; out=toLearn(0, R[0]); }
+    else if(g===2){ c[4]=Math.max(1.3, ease-0.15); out=toReview(hard); }
+    else if(g===3){ out=toReview(good); }
+    else { c[4]=ease+0.15; out=toReview(easy); }
   } else { // relearning
-    if(g===1) out=toLearn(0, RELEARN[0]);
-    else if(g===2) out=toLearn(step, RELEARN[step]*1.5);
-    else if(g===3){ if(step+1>=RELEARN.length) out=toReview(ivl); else out=toLearn(step+1, RELEARN[step+1]); }
-    else out=toReview(ivl+1);
+    step=Math.min(step, R.length-1);
+    if(g===1) out=toLearn(0, R[0]);
+    else if(g===2) out=toLearn(step, R[step]*1.5);
+    else if(g===3){ if(step+1>=R.length) out=toReview(c[3]); else out=toLearn(step+1, R[step+1]); }
+    else out=toReview(c[3]+1);
   }
   c[5]++; c[7]=nowMin;
   c[4]=Math.round(c[4]*100)/100;
-  return {card:c, ...out};
+  return {card:c, score, mastered, ...out};
 }
 function fmtIvl(o){
   if(o.mins!==undefined) return o.mins<60 ? Math.round(o.mins)+'m' : Math.round(o.mins/60)+'h';
@@ -135,7 +175,7 @@ async function initRemote(){
       const data=doc.data()||{};
       if(doc.id==='meta'){
         const rs=data.settings||{};
-        if((rs._t||0)>(st()._t||0)){ S.settings={...DEFAULTS,...rs}; changedLocal=true; } else if((st()._t||0)>(rs._t||0)) metaDirty=true;
+        if((rs._t||0)>(st()._t||0)){ S.settings=cleanSettings(rs); changedLocal=true; } else if((st()._t||0)>(rs._t||0)) metaDirty=true;
         for(const [k,v] of Object.entries(data.days||{})){
           const l=S.days[k];
           if(!l){ S.days[k]=v; changedLocal=true; continue; }
@@ -145,6 +185,7 @@ async function initRemote(){
       } else if(/^c\d$/.test(doc.id)){
         for(const [k,v] of Object.entries(data.cards||{})){
           remoteKeys.add(k);
+          v=normCard(Array.isArray(v)?v.slice():v); if(!v) continue;
           const l=S.cards[k];
           if(!l || (v[7]||0)>(l[7]||0)){ S.cards[k]=v; changedLocal=true; }
           else if((l[7]||0)>(v[7]||0) || JSON.stringify(l)!==JSON.stringify(v)) dirty.add(doc.id);
@@ -195,7 +236,7 @@ function pyWord(p){ return p.split(/\s+/).map(s=>'<span class="tone'+toneOf(s)+'
 function hanColored(w){ const ch=[...w.s], sy=w.p.split(/\s+/); if(ch.length!==sy.length) return esc(w.s); return ch.map((c,i)=>'<span class="tone'+toneOf(sy[i])+'">'+esc(c)+'</span>').join(''); }
 function markWord(zh,w){ return esc(zh).split(esc(w.s)).join('<mark>'+esc(w.s)+'</mark>'); }
 function stripTones(s){ return s.normalize('NFD').replace(/[̀-ͯ]/g,'').replace(/ü/g,'v').toLowerCase(); }
-function cardClass(c){ if(!c||c[0]===0) return 'new'; if(c[8]) return 'sus'; if(c[0]!==2) return 'learn'; return c[3]>=21?'mature':'young'; }
+function cardClass(c){ if(!c||c[0]===0) return 'new'; if(c[8]) return 'sus'; if(isMastered(c)) return 'mastered'; if(c[0]!==2) return 'learn'; return 'young'; }
 function toast(msg){ const t=document.createElement('div'); t.className='toast'; t.setAttribute('role','status'); t.textContent=msg; document.body.appendChild(t); setTimeout(()=>t.remove(),2200); }
 
 /* ---------- speech ---------- */
@@ -220,7 +261,7 @@ function render(){
 function levelProgress(){
   const dirs=enabledDirs(); const out=[];
   for(let L=1;L<=6;L++){
-    const r={L,mature:0,young:0,learn:0,total:0};
+    const r={L,mastered:0,young:0,learn:0,total:0};
     for(const w of WORDS){ if(w.l!==L) continue; for(const d of dirs){ r.total++; const k=cardClass(C(keyOf(w,d))); if(k in r) r[k]++; } }
     out.push(r);
   }
@@ -260,9 +301,9 @@ function renderToday(){
     <section class="panel"><h2>Progress by level</h2>
       ${prog.map(r=>{ const on=st().levels.includes(r.L), pc=x=>(x/r.total*100).toFixed(2)+'%';
         return `<div class="lvl ${on?'':'off'}"><span class="nm">HSK ${r.L}</span>
-          <div class="bar" role="img" aria-label="HSK ${r.L}: ${r.mature} mature, ${r.young} young, ${r.learn} learning of ${r.total} cards"><i style="width:${pc(r.mature)};background:var(--accent)"></i><i style="width:${pc(r.young)};background:var(--young)"></i><i style="width:${pc(r.learn)};background:var(--learn)"></i></div>
-          <span class="pct">${Math.round((r.mature+r.young)/r.total*100)}%</span></div>`; }).join('')}
-      <div class="legend"><span><i style="background:var(--accent)"></i>Mature (21d+)</span><span><i style="background:var(--young)"></i>Young</span><span><i style="background:var(--learn)"></i>Learning</span><span><i style="background:var(--new)"></i>New</span></div>
+          <div class="bar" role="img" aria-label="HSK ${r.L}: ${r.mastered} mastered, ${r.young} reviewing, ${r.learn} learning of ${r.total} cards"><i style="width:${pc(r.mastered)};background:var(--accent)"></i><i style="width:${pc(r.young)};background:var(--young)"></i><i style="width:${pc(r.learn)};background:var(--learn)"></i></div>
+          <span class="pct">${Math.round(r.mastered/r.total*100)}%</span></div>`; }).join('')}
+      <div class="legend"><span><i style="background:var(--accent)"></i>Mastered (score ${SC().thr}+)</span><span><i style="background:var(--young)"></i>Reviewing</span><span><i style="background:var(--learn)"></i>Learning</span><span><i style="background:var(--new)"></i>New</span></div>
     </section>
     <section class="panel"><h2>Reviews due, next 7 days</h2>
       <div class="fc">${fc.map((n,i)=>{ const d=new Date(dayStart(today()+i+1)); return `<div><em>${n}</em><i style="height:${Math.round(n/fmax*60)}px"></i><span>${wd[d.getDay()]}</span></div>`; }).join('')}</div>
@@ -335,6 +376,7 @@ function renderCard(){
       <div class="py">${pyWord(w.p)} ${canSpeak?`<button class="say" id="sayw" aria-label="Play word">▶</button>`:''}</div>
       <div class="en">${esc(w.e)}</div>
       <div class="meta">${w.t?`<span>Traditional <span class="han">${esc(w.t)}</span></span>`:''}${w.c?`<span>Measure word <span class="han">${esc(w.c)}</span></span>`:''}</div>
+      ${scoreHtml(C(cur.k))}
       ${exampleHtml(w,'back')}`;
   }
   inner+='</div>';
@@ -343,8 +385,10 @@ function renderCard(){
   else {
     const c=C(cur.k), now=Date.now();
     const lab=['Again','Hard','Good','Easy'];
-    foot=`<div class="grades">${[1,2,3,4].map(g=>`<button class="g${g}" data-g="${g}"><span>${lab[g-1]}</span><small>${fmtIvl(schedule(c,g,now,true))}</small></button>`).join('')}</div>
-      <div class="hint">Again: forgot · Hard: slow recall · Good: recalled · Easy: instant</div>`;
+    const r=[null,1,2,3,4].map(g=>g&&schedule(c,g,now,true));
+    const deltaTxt=(c,x)=>{ const dv=x.score-scoreOf(c); return (x.mastered&&!isMastered(c))?'★ '+x.score:(dv>0?'+':dv<0?'−':'±')+Math.abs(dv); };
+    foot=`<div class="grades">${[1,2,3,4].map(g=>`<button class="g${g}" data-g="${g}" aria-label="${lab[g-1]}: next in ${fmtIvl(r[g])}, score ${r[g].score}"><span>${lab[g-1]}</span><small>${fmtIvl(r[g])}</small><span class="d">${deltaTxt(c,r[g])}</span></button>`).join('')}</div>
+      <div class="hint">Buttons show the next gap and the score change${SC().easyMaster?' · Easy marks the card mastered':''}</div>`;
   }
   studyShell(inner, foot);
   renderCounts();
@@ -353,6 +397,12 @@ function renderCard(){
   const sw=document.getElementById('sayw'); if(sw) sw.onclick=()=>say(w.s);
   document.querySelectorAll('[data-say]').forEach(b=>b.onclick=()=>say(SENTS[w.x[+b.dataset.say]][0]));
   if(!revealed && d===0 && st().autoplay && st().pyFront) say(w.s);
+}
+function scoreHtml(c){
+  const sc=SC(), v=scoreOf(c), full=v>=sc.thr && !!c && c[0]!==0;
+  const label = !c||c[0]===0 ? 'New card' : 'Score';
+  return `<div class="score" aria-label="Card score ${v} of ${sc.thr}"><span>${label}</span><b>${v}</b><span>/ ${sc.thr}</span>
+    <span class="smeter ${full?'full':''}"><i style="width:${Math.min(100,Math.round(v/sc.thr*100))}%"></i></span>${full?'<span class="mchip">Mastered</span>':''}</div>`;
 }
 function reveal(){ revealed=true; renderCard(); if(st().autoplay) say(cur.w.s); }
 function answer(g){
@@ -430,7 +480,7 @@ function cardInfo(c){
   if(c[8]) return 'Suspended';
   const due=c[2]*MIN, dd=dayOf(due)-today();
   const when = c[0]===2 ? (dd<=0?'due today':dd===1?'due tomorrow':'due in '+fmtIvl({days:dd})) : 'learning';
-  return `${c[0]===2?'Interval '+fmtIvl({days:c[3]}):'Learning'} · ${when}<br>Reviews ${c[5]} · Lapses ${c[6]} · Ease ${Math.round(c[4]*100)}%`;
+  return `Score ${scoreOf(c)} / ${SC().thr}${isMastered(c)?' · mastered':''}<br>${c[0]===2?'Interval '+fmtIvl({days:c[3]}):'Learning'} · ${when}<br>Reviews ${c[5]} · Lapses ${c[6]} · Ease ${Math.round(c[4]*100)}%`;
 }
 function wordSheet(w){
   let confirmReset=false;
@@ -453,8 +503,8 @@ function wordSheet(w){
     document.getElementById('sclose').onclick=close;
     const sw=document.getElementById('sayw'); if(sw) sw.onclick=()=>say(w.s);
     layer.querySelectorAll('[data-say]').forEach(b=>b.onclick=()=>say(SENTS[w.x[+b.dataset.say]][0]));
-    document.getElementById('sus').onclick=()=>{ for(const d of DIRS){ const k=keyOf(w,d); const c=C(k)||[0,0,0,0,2.5,0,0,0,0]; c[8]=sus?0:1; c[7]=Math.floor(Date.now()/MIN); S.cards[k]=c; touch(k);} draw(); };
-    document.getElementById('reset').onclick=()=>{ if(!confirmReset){ confirmReset=true; draw(); return; } for(const d of DIRS){ const k=keyOf(w,d); if(C(k)){ S.cards[k]=[0,0,0,0,2.5,0,0,Math.floor(Date.now()/MIN),0]; touch(k);} } toast('Progress reset for '+w.s); confirmReset=false; draw(); };
+    document.getElementById('sus').onclick=()=>{ for(const d of DIRS){ const k=keyOf(w,d); const c=C(k)||blankCard(); c[8]=sus?0:1; c[7]=Math.floor(Date.now()/MIN); S.cards[k]=c; touch(k);} draw(); };
+    document.getElementById('reset').onclick=()=>{ if(!confirmReset){ confirmReset=true; draw(); return; } for(const d of DIRS){ const k=keyOf(w,d); if(C(k)){ const b=blankCard(); b[7]=Math.floor(Date.now()/MIN); S.cards[k]=b; touch(k);} } toast('Progress reset for '+w.s); confirmReset=false; draw(); };
   };
   const close=()=>{ layer.innerHTML=''; listWords(); };
   draw();
@@ -462,8 +512,12 @@ function wordSheet(w){
 
 /* ---------- settings ---------- */
 function setS(patch){ Object.assign(S.settings, patch, {_t:Date.now()}); touch(); applyTheme(); }
+const SC_STEP={pts:[1,-10,10], thr:[1,1,50], mult:[0.5,1,10], grad:[1,1,60], easyIvl:[1,1,365], ease:[0.1,1.3,5], easyBonus:[0.05,1,3], hardMul:[0.05,1,2], lapseMul:[0.1,0,1], maxIvl:[365,30,36500]};
+function scFmt(k,v){ if(k==='pts') return (v>0?'+':v<0?'−':'')+Math.abs(v); if(k==='mult') return '×'+(+v.toFixed(1)); if(['ease','easyBonus','hardMul','lapseMul'].includes(k)) return Math.round(v*100)+'%'; if(k==='maxIvl') return fmtIvl({days:v}); if(k==='grad'||k==='easyIvl') return v+'d'; return String(v); }
+function scStepper(k,i){ const v=i===undefined?SC()[k]:SC()[k][i], id='sc-'+k+(i===undefined?'':i); return `<div class="step"><button data-sck="${k}" ${i===undefined?'':`data-i="${i}"`} data-dir="-1" aria-label="Lower">−</button><output id="${id}">${scFmt(k,v)}</output><button data-sck="${k}" ${i===undefined?'':`data-i="${i}"`} data-dir="1" aria-label="Raise">+</button></div>`; }
+function setSc(patch){ S.settings.sc=cleanSc({...SC(),...patch}); S.settings._t=Date.now(); touch(); }
 function renderSettings(){
-  const s=st();
+  const s=st(), sc=SC();
   const sw=(id,label,help,on)=>`<div class="srow"><label for="${id}">${label}${help?`<small>${help}</small>`:''}</label><input type="checkbox" class="sw" id="${id}" ${on?'checked':''}></div>`;
   const seg=(id,opts,val)=>`<div class="seg" id="${id}">${opts.map(([v,l])=>`<button data-v="${v}" aria-pressed="${v===val}">${l}</button>`).join('')}</div>`;
   const stepper=(id,val)=>`<div class="step"><button data-step="${id}" data-dv="-5" aria-label="Fewer">−</button><output id="${id}">${val}</output><button data-step="${id}" data-dv="5" aria-label="More">+</button></div>`;
@@ -478,6 +532,23 @@ function renderSettings(){
       <div class="srow"><label>Maximum reviews per day</label>${stepper('maxRev',s.maxRev)}</div>
       <div class="srow"><label>Order of new words</label>${seg('order',[['level','By level'],['random','Shuffled']],s.order)}</div>
       ${sw('pyFront','Show pinyin on the 汉字 side','Off tests reading the characters too.',s.pyFront)}
+    </div></section>
+    <section><h2 style="margin-bottom:8px">Scoring</h2><div class="set" id="scset">
+      <div class="srow"><label>Points per answer<small>Added to the card’s score. The score never drops below 0, and Again always drops it to at most half the mastery level.</small></label></div>
+      <div class="ptsgrid">${['Again','Hard','Good','Easy'].map((l,i)=>`<div><span class="c-g${i+1}">${l}</span>${scStepper('pts',i)}</div>`).join('')}</div>
+      <div class="srow"><label>Mastered at score<small>Cards at or above this score count as mastered.</small></label>${scStepper('thr')}</div>
+      ${sw('easyMaster','Easy marks a card as mastered','Raises the score straight to the mastery level.',sc.easyMaster)}
+      <div class="srow"><label>Mastered cards come back<small>Their gaps are stretched by this factor, so they rarely appear.</small></label>${scStepper('mult')}</div>
+      <div class="srow"><label>Learning steps (minutes)<small>Short repeats for new cards before they graduate.</small></label><input class="stepstxt" id="sc-steps" inputmode="numeric" value="${sc.steps.join(' ')}" aria-label="Learning steps in minutes"></div>
+      <div class="srow"><label>Relearning steps (minutes)<small>Used after you press Again on a review card.</small></label><input class="stepstxt" id="sc-relearn" inputmode="numeric" value="${sc.relearn.join(' ')}" aria-label="Relearning steps in minutes"></div>
+      <div class="srow"><label>First gap after Good (days)</label>${scStepper('grad')}</div>
+      <div class="srow"><label>First gap after Easy (days)<small>Before the mastery stretch.</small></label>${scStepper('easyIvl')}</div>
+      <div class="srow"><label>Starting ease<small>How much Good grows the gap. Applies to new cards.</small></label>${scStepper('ease')}</div>
+      <div class="srow"><label>Easy bonus</label>${scStepper('easyBonus')}</div>
+      <div class="srow"><label>Hard growth</label>${scStepper('hardMul')}</div>
+      <div class="srow"><label>Gap kept after a lapse</label>${scStepper('lapseMul')}</div>
+      <div class="srow"><label>Longest gap</label>${scStepper('maxIvl')}</div>
+      <div class="srow"><label>Restore the default scoring</label><button class="ghost" id="screset">Reset</button></div>
     </div></section>
     <section><h2 style="margin-bottom:8px">Example sentences</h2><div class="set">
       ${sw('examples','Show example sentences','From the Tatoeba project. About 3 in 4 words have one.',s.examples)}
@@ -498,22 +569,33 @@ function renderSettings(){
       <div class="srow"><label>Reset all progress<small>Clears every card and your history.</small></label><button class="ghost danger" id="wipe">Reset</button></div>
     </div></section>
     <section class="note"><h2 style="margin-bottom:6px">How scoring works</h2>
-      <p style="margin:0 0 8px">Spaced repetition based on SM-2, the algorithm behind Anki. New cards go through short steps (1 min, then 10 min) before graduating to a 1-day interval. After that, each answer sets the next gap: <b>Good</b> multiplies it by the card’s ease (starting at 250%), <b>Hard</b> grows it by 20% and lowers ease, <b>Easy</b> adds a 30% bonus and raises ease, <b>Again</b> sends the card back to relearning and lowers ease. Cards you find hard come back often; easy ones space out to months.</p>
+      <p style="margin:0 0 8px">Each card has a score. Every answer adds points (now ${sc.pts.map(v=>scFmt('pts',v)).join(' / ')} for Again / Hard / Good / Easy). At ${sc.thr} points a card is mastered${sc.easyMaster?', and Easy gets it there in one tap':''}. The score sets how rarely a card returns: the gap until its next review grows with each correct answer (SM-2, the method Anki uses), and mastered cards get that gap stretched ${scFmt('mult',sc.mult)} more. Again sends the card back to short relearning steps and drops its score to at most ${Math.floor(sc.thr/2)}, so it has to earn mastered status again.</p>
+      <p style="margin:0 0 8px">Backups include every card’s score, gap and history, plus these scoring settings.</p>
       <p style="margin:0">Word list: HSK 2.0 levels 1–6 with pinyin and CC-CEDICT definitions. Example sentences: <a href="https://tatoeba.org" target="_blank" rel="noopener noreferrer">Tatoeba</a>, CC BY 2.0 FR. The app makes no outside requests; nothing is tracked.</p></section>
   </div>`;
   document.getElementById('lvls').onclick=e=>{ const b=e.target.closest('[data-l]'); if(!b) return; const L=+b.dataset.l; const set=new Set(st().levels); set.has(L)?set.delete(L):set.add(L); setS({levels:[...set].sort()}); b.setAttribute('aria-pressed', String(set.has(L))); };
   for(const id of ['dirs','order','theme']) document.getElementById(id).onclick=e=>{ const b=e.target.closest('[data-v]'); if(!b) return; setS({[id]:b.dataset.v}); document.querySelectorAll('#'+id+' [data-v]').forEach(x=>x.setAttribute('aria-pressed', String(x===b))); };
   view.querySelectorAll('[data-step]').forEach(b=>b.onclick=()=>{ const id=b.dataset.step, lim=id==='newPerDay'?[0,100]:[10,9995]; const v=Math.min(lim[1],Math.max(lim[0], st()[id] + +b.dataset.dv)); setS({[id]:v}); document.getElementById(id).textContent=v; });
+  document.getElementById('scset').addEventListener('click',e=>{ const b=e.target.closest('[data-sck]'); if(!b) return;
+    const k=b.dataset.sck, [stp,lo,hi]=SC_STEP[k], dir=+b.dataset.dir;
+    if(k==='pts'){ const i=+b.dataset.i, a=SC().pts.slice(); a[i]=Math.min(hi,Math.max(lo,a[i]+dir*stp)); setSc({pts:a}); document.getElementById('sc-pts'+i).textContent=scFmt(k,a[i]); return; }
+    const v=Math.min(hi,Math.max(lo,Math.round((SC()[k]+dir*stp)*100)/100)); setSc({[k]:v}); document.getElementById('sc-'+k).textContent=scFmt(k,SC()[k]); });
+  document.getElementById('easyMaster').onchange=e=>setSc({easyMaster:e.target.checked});
+  for(const k of ['steps','relearn']){ const el=document.getElementById('sc-'+k); el.onchange=()=>{
+    const a=el.value.trim().split(/[\s,]+/).map(Number).filter(n=>isFinite(n)&&n>0).slice(0,6);
+    if(!a.length){ el.value=SC()[k].join(' '); toast('Enter minutes separated by spaces, like “1 10”'); return; }
+    setSc({[k]:a}); el.value=SC()[k].join(' '); toast('Steps saved'); }; }
+  let scArm=false; const sr=document.getElementById('screset');
+  sr.onclick=()=>{ if(!scArm){ scArm=true; sr.textContent='Tap again'; setTimeout(()=>{ scArm=false; if(sr.isConnected) sr.textContent='Reset'; },4000); return; } setSc(SC_DEFAULTS); toast('Default scoring restored'); renderSettings(); };
   for(const id of ['pyFront','examples','exPinyin','exFront','tones','autoplay']){ const el=document.getElementById(id); if(el) el.onchange=()=>setS({[id]:el.checked}); }
-  document.getElementById('bkcopy').onclick=()=>{ const txt=JSON.stringify({app:'hsk-trainer',v:1,cards:S.cards,days:S.days,settings:S.settings}); const ta=document.getElementById('bk');
+  const bkText=()=>JSON.stringify({app:'hsk-trainer',v:2,saved:new Date().toISOString(),cardFields:['state','step','dueMin','intervalDays','ease','reps','lapses','lastMin','suspended','score'],cards:S.cards,days:S.days,settings:S.settings});
+  document.getElementById('bkcopy').onclick=()=>{ const txt=bkText(); const ta=document.getElementById('bk');
     navigator.clipboard.writeText(txt).then(()=>toast('Backup copied')).catch(()=>{ ta.value=txt; ta.select(); toast('Select all and copy the text above'); }); };
-  const bkText=()=>JSON.stringify({app:'hsk-trainer',v:1,cards:S.cards,days:S.days,settings:S.settings});
   const bs=document.getElementById('bksave'); if(bs) bs.onclick=()=>{ const a=document.createElement('a'); a.href=URL.createObjectURL(new Blob([bkText()],{type:'application/json'})); a.download='hsk-trainer-backup-'+dayKey(today())+'.json'; document.body.appendChild(a); a.click(); setTimeout(()=>{ URL.revokeObjectURL(a.href); a.remove(); },1000); };
   const bf=document.getElementById('bkfile'); if(bf) bf.onchange=()=>{ const f=bf.files[0]; if(!f) return; if(f.size>5e6){ toast('That file is too large to be a backup'); return; } f.text().then(t=>{ document.getElementById('bk').value=t; document.getElementById('bkrestore').click(); }); bf.value=''; };
   document.getElementById('bkrestore').onclick=()=>{ const ta=document.getElementById('bk'); try{ const d=JSON.parse(ta.value); if(d.app!=='hsk-trainer'||typeof d.cards!=='object') throw 0;
-      const ok=v=>Array.isArray(v)&&v.length===9&&v.every(n=>typeof n==='number'&&isFinite(n));
-      const cards={}; for(const [k,v] of Object.entries(d.cards)) if(typeof k==='string'&&k.length<40&&ok(v)) cards[k]=v;
-      S.cards=cards; S.days=(d.days&&typeof d.days==='object')?d.days:{}; S.settings={...DEFAULTS,...(d.settings||{}),_t:Date.now()};
+      S.settings={...cleanSettings(d.settings),_t:Date.now()};
+      S.cards=normCards(d.cards); S.days=(d.days&&typeof d.days==='object')?d.days:{};
       for(let i=0;i<10;i++) dirty.add('c'+i); touch(); applyTheme(); toast('Progress restored'); ta.value=''; render();
     }catch(e){ toast('That text isn’t a backup from this app'); } };
   let wipeArm=false; const wb=document.getElementById('wipe');
